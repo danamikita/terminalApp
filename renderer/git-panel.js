@@ -13,10 +13,9 @@ const branchCancelBtn = document.getElementById('branch-cancel');
 const branchSubmitBtn = document.getElementById('branch-submit');
 let branchModalFolder = null;
 
-async function openGitForFolder(folder) {
-  filesPanelState = { folderId: folder.id, view: 'git' };
-  gitPanelState = {
-    folderId: folder.id,
+function freshGitPanelState(folderId) {
+  return {
+    folderId,
     branches: null,
     status: null,
     selectedFile: null,
@@ -28,10 +27,23 @@ async function openGitForFolder(folder) {
     busy: null,
     errorText: null,
   };
-  singleModeShowing = 'files';
+}
+
+async function openGitForFolder(folder) {
+  filesPanelState = { folderId: folder.id, view: 'git' };
+  gitPanelState = freshGitPanelState(folder.id);
+  setPrimaryPane({ kind: 'files' });
   applyLayout();
   renderSidebar();
   await refreshGitPanel(folder);
+}
+
+// Splits the folder's Git view open alongside whatever's primary.
+async function splitGitForFolder(folder) {
+  filesPanelState = { folderId: folder.id, view: 'git' };
+  gitPanelState = freshGitPanelState(folder.id);
+  toggleSplitPane({ kind: 'files' });
+  if (anyPaneShows('files')) await refreshGitPanel(folder);
 }
 
 async function refreshGitPanel(folder) {

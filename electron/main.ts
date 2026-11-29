@@ -4,9 +4,10 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
 import { execFileSync, execFile, exec } from 'child_process';
-import { loadConfig, saveConfig, makeFolder, setConfigDirName } from '../src/config';
+import { loadConfig, saveConfig, makeFolder, setConfigDirName, getConfigDir } from '../src/config';
 import { AppState, FolderConfig, FolderSnapshot, GitFileStatusCode, IdeRuleConfig, ShellType, TrustedDevice } from '../src/types';
 import { PtySession } from '../src/pty-session';
+import { BrowserSession, OFFSCREEN_BOUNDS } from '../src/browser-session';
 import { OmniSharpServer, pathToFileUri } from '../src/omnisharp';
 import { findIdeMatches, buildLaunchPlan, defaultIdeRules } from '../src/ide-rules';
 import {
@@ -27,10 +28,12 @@ import {
 } from '../src/git';
 import { searchFileNames, searchFileContents } from '../src/file-search';
 import { startWebDriver, getLanAddress, getTailscaleAddress, getTailscaleMagicDnsName, WebDriverHandle } from './web-driver';
-import { savePastedImage } from './pasted-images';
+import { startMcpBridge, McpBridgeHandle } from './mcp-bridge';
+import { savePastedImage, listPastedImages, deletePastedImage } from './pasted-images';
 
 interface FolderState extends FolderConfig {
   sessions: PtySession[];
+  browserSessions: BrowserSession[];
   expanded: boolean;
   omnisharp?: OmniSharpServer;
 }
@@ -45,7 +48,7 @@ if (!app.isPackaged) {
   setConfigDirName(isTestMode ? '.terminalapp-test' : '.terminalapp-dev');
 }
 const config = loadConfig();
-const folders: FolderState[] = config.folders.map((f) => ({ ...f, sessions: [], expanded: true }));
+const folders: FolderState[] = config.folders.map((f) => ({ ...f, sessions: [], browserSessions: [], expanded: true }));
 // Test-mode never auto-resumes real sessions, even if a prior test run saved some.
 let autoResumeEnabled = isTestMode ? false : config.autoResume !== false;
 let ideRules: IdeRuleConfig[] = config.ideRules && config.ideRules.length > 0 ? config.ideRules : defaultIdeRules();
@@ -57,6 +60,7 @@ let lastSeenFlushTimer: NodeJS.Timeout | null = null;
 let win: BrowserWindow | null = null;
 let activeClone: { cancel: () => void } | null = null;
 let webDriver: WebDriverHandle | null = null;
+let mcpBridge: McpBridgeHandle | null = null;
 const WEB_DRIVER_PORT = Number(process.env.TERMINALAPP_WEBDRIVER_PORT) || 47832;
 
 function sendToWindow(channel: string, payload: unknown): void {
@@ -131,6 +135,23 @@ function findSession(sessionId: string): PtySession | undefined {
   return undefined;
 }
 
+function findBrowserSession(id: string): BrowserSession | undefined {
+  for (const folder of folders) {
+    const bs = folder.browserSessions.find((b) => b.id === id);
+    if (bs) return bs;
+  }
+  return undefined;
+}
+
+function removeBrowserSession(bs: BrowserSession): void {
+  win?.contentView.removeChildView(bs.view);
+  bs.destroy();
+  const folder = findFolder(bs.folderId);
+  if (!folder) return;
+  const idx = folder.browserSessions.indexOf(bs);
+  if (idx >= 0) folder.browserSessions.splice(idx, 1);
+}
+
 // One OmniSharp process per folder, started lazily the first time a C# file
 // is touched in it (not pre-detected — OmniSharp itself discovers any
 // .sln/.csproj under `cwd` recursively, so spawning eagerly for every folder
@@ -140,6 +161,52 @@ function getOrCreateOmniSharp(folder: FolderState): OmniSharpServer {
     folder.omnisharp = new OmniSharpServer({ folderId: folder.id, cwd: folder.path });
   }
   return folder.omnisharp;
+}
+
+// Cheap bounded directory walk used only to decide whether a folder looks
+// like a C# project, so warm-up (below) doesn't spawn a dotnet process for
+// every folder regardless of content — same resource-cost rationale as
+// getOrCreateOmniSharp's comment, just checked earlier.
+const WARMUP_SCAN_DIR_BUDGET = 500;
+const WARMUP_SKIP_DIRS = new Set(['node_modules', '.git', 'bin', 'obj', '.vs', 'dist', 'build']);
+
+async function hasCsharpProject(rootDir: string): Promise<boolean> {
+  let dirsScanned = 0;
+  const queue: string[] = [rootDir];
+  while (queue.length > 0) {
+    if (dirsScanned >= WARMUP_SCAN_DIR_BUDGET) return false;
+    const dir = queue.shift()!;
+    dirsScanned++;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (!WARMUP_SKIP_DIRS.has(entry.name)) queue.push(path.join(dir, entry.name));
+      } else if (/\.(sln|csproj)$/i.test(entry.name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Starts a folder's OmniSharp process (and its solution/project load) as
+// soon as the folder looks like a C# project, instead of waiting for the
+// user to open a .cs file. By the time they actually invoke Go to
+// Definition/Find References, the slow part (dotnet cold start + MSBuild
+// project load) has already happened in the background.
+async function warmUpOmniSharpIfCsharp(folder: FolderState): Promise<void> {
+  if (folder.omnisharp) return; // already started/starting
+  if (!(await hasCsharpProject(folder.path))) return;
+  getOrCreateOmniSharp(folder)
+    .ensureStarted()
+    .catch((err) => {
+      console.log(`[omnisharp:${folder.id}] warm-up failed: ${(err as Error).message}`);
+    });
 }
 
 function pathIsValidDir(p: string): boolean {
@@ -202,6 +269,17 @@ function createSessionForFolder(folder: FolderState, command: string, shell?: Sh
   return session;
 }
 
+const DEFAULT_BROWSER_URL = 'https://www.google.com';
+
+function createBrowserSessionForFolder(folder: FolderState, url?: string): BrowserSession {
+  const bs = new BrowserSession({ folderId: folder.id, url: url?.trim() || DEFAULT_BROWSER_URL });
+  bs.onUpdate = () => pushState();
+  win?.contentView.addChildView(bs.view);
+  bs.setBounds(OFFSCREEN_BOUNDS); // rendered and capturable immediately, just not on-screen until a pane claims it
+  folder.browserSessions.push(bs);
+  return bs;
+}
+
 function resumeSessionsOnStartup(): void {
   if (!autoResumeEnabled) return;
   for (const folder of folders) {
@@ -234,6 +312,13 @@ function getState(): AppState {
         exitCode: s.exitCode,
         activity: s.activity,
         attention: s.attention,
+      })),
+      browserSessions: f.browserSessions.map((b) => ({
+        id: b.id,
+        folderId: b.folderId,
+        name: b.name,
+        url: b.url,
+        loading: b.loading,
       })),
     })),
   };
@@ -319,6 +404,7 @@ function createWindow(): void {
     persist();
     for (const folder of folders) {
       for (const session of folder.sessions) session.kill();
+      for (const bs of folder.browserSessions) bs.destroy();
       folder.omnisharp?.stop();
     }
   });
@@ -401,6 +487,71 @@ if (!gotLock) {
     registerWindowsContextMenu();
     handleAddFolderArg(process.argv);
     setupAutoUpdate();
+    for (const folder of folders) warmUpOmniSharpIfCsharp(folder);
+    startMcpBridge(
+      {
+        getState,
+        createSession: (folderId, command, shell) => createSessionInFolder(folderId, command, shell as ShellType),
+        writeToSession: (sessionId, data) => {
+          const session = findSession(sessionId);
+          if (!session) return false;
+          session.write(data);
+          return true;
+        },
+        getSessionBuffer: (sessionId) => findSession(sessionId)?.getBuffer() ?? null,
+        killSession: killSessionById,
+        createBrowserSession: (folderId, url) => {
+          const folder = findFolder(folderId);
+          if (!folder) return { ok: false, error: 'Folder not found' };
+          const bs = createBrowserSessionForFolder(folder, url);
+          // "Add a new Chrome session in this view" should actually show up in
+          // a pane, not just exist invisibly -- split it in next to whatever's
+          // already open, same as clicking a session's own split icon would.
+          sendToWindow('app:show-browser-session', { id: bs.id });
+          return { ok: true, id: bs.id };
+        },
+        navigateBrowser: (id, url) => {
+          const bs = findBrowserSession(id);
+          if (!bs) return false;
+          bs.navigate(url);
+          return true;
+        },
+        browserNav: (id, action) => {
+          const bs = findBrowserSession(id);
+          if (!bs) return false;
+          if (action === 'back') bs.goBack();
+          else if (action === 'forward') bs.goForward();
+          else if (action === 'reload') bs.reload();
+          else if (action === 'stop') bs.stop();
+          return true;
+        },
+        captureBrowserPng: async (id) => {
+          const bs = findBrowserSession(id);
+          if (!bs) return null;
+          // capturePage() needs the view actually on-screen (a fully
+          // off-window view has no composited surface to capture) -- make
+          // sure it's shown in a pane first, same as create does, and give
+          // the renderer a moment to report real bounds and paint a frame.
+          sendToWindow('app:show-browser-session', { id });
+          await new Promise((r) => setTimeout(r, 400));
+          return bs.capturePagePng();
+        },
+        getBrowserText: async (id) => (await findBrowserSession(id)?.getPageText()) ?? null,
+        killBrowserSession: (id) => {
+          const bs = findBrowserSession(id);
+          if (!bs) return false;
+          removeBrowserSession(bs);
+          return true;
+        },
+      },
+      getConfigDir()
+    )
+      .then((handle) => {
+        mcpBridge = handle;
+      })
+      .catch((e) => {
+        console.log(`[mcp-bridge] failed to start: ${(e as Error).message}`);
+      });
   });
 }
 
@@ -410,6 +561,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   webDriver?.stop();
+  mcpBridge?.stop();
   if (lastSeenFlushTimer) {
     clearTimeout(lastSeenFlushTimer);
     lastSeenFlushTimer = null;
@@ -430,9 +582,10 @@ ipcMain.handle('app:pick-directory', async (_e, args?: { title?: string }) => {
 });
 
 function registerFolder(name: string, resolved: string): void {
-  const folder: FolderState = { ...makeFolder(name, resolved), sessions: [], expanded: true };
+  const folder: FolderState = { ...makeFolder(name, resolved), sessions: [], browserSessions: [], expanded: true };
   folders.push(folder);
   persist();
+  warmUpOmniSharpIfCsharp(folder);
 }
 
 ipcMain.handle('app:add-folder', (_e, args: { folderPath: string; name: string }) => {
@@ -490,6 +643,7 @@ ipcMain.handle('app:remove-folder', (_e, args: { folderId: string }) => {
   const folder = findFolder(args.folderId);
   if (!folder) return { ok: false, error: 'Folder not found', state: getState() };
   for (const session of folder.sessions) session.kill();
+  for (const bs of [...folder.browserSessions]) removeBrowserSession(bs);
   folder.omnisharp?.stop();
   const idx = folders.indexOf(folder);
   if (idx >= 0) folders.splice(idx, 1);
@@ -546,6 +700,60 @@ ipcMain.handle('app:create-session', (_e, args: { folderId: string; command: str
   return { ok: true, state: getState(), sessionId: result.sessionId };
 });
 
+ipcMain.handle('app:create-browser-session', (_e, args: { folderId: string; url?: string }) => {
+  const folder = findFolder(args.folderId);
+  if (!folder) return { ok: false, error: 'Folder not found', state: getState() };
+  const bs = createBrowserSessionForFolder(folder, args.url);
+  return { ok: true, state: getState(), browserSessionId: bs.id };
+});
+
+ipcMain.handle('app:kill-browser-session', (_e, args: { id: string }) => {
+  const bs = findBrowserSession(args.id);
+  if (bs) removeBrowserSession(bs);
+  return { ok: true, state: getState() };
+});
+
+ipcMain.handle('app:capture-browser-session', async (_e, args: { id: string }) => {
+  const bs = findBrowserSession(args.id);
+  if (!bs) return { ok: false, error: 'Browser session not found' };
+  const png = await bs.capturePagePng();
+  return { ok: true, dataBase64: png.toString('base64') };
+});
+
+ipcMain.handle('app:rename-browser-session', (_e, args: { id: string; name: string }) => {
+  const bs = findBrowserSession(args.id);
+  if (!bs) return { ok: false, error: 'Browser session not found', state: getState() };
+  bs.rename(args.name);
+  return { ok: true, state: getState() };
+});
+
+ipcMain.handle('app:browser-navigate', (_e, args: { id: string; url: string }) => {
+  findBrowserSession(args.id)?.navigate(args.url);
+  return { ok: true, state: getState() };
+});
+
+ipcMain.handle(
+  'app:browser-nav',
+  (_e, args: { id: string; action: 'back' | 'forward' | 'reload' | 'stop' }) => {
+    const bs = findBrowserSession(args.id);
+    if (bs) {
+      if (args.action === 'back') bs.goBack();
+      else if (args.action === 'forward') bs.goForward();
+      else if (args.action === 'reload') bs.reload();
+      else if (args.action === 'stop') bs.stop();
+    }
+    return { ok: true };
+  }
+);
+
+// Sent continuously while a split divider or the sidebar is being dragged, so
+// the embedded page's native view tracks the pane's on-screen rect in real
+// time -- fire-and-forget (app:state already carries url/title/loading, this
+// is purely geometry).
+ipcMain.on('app:set-browser-bounds', (_e, args: { id: string; x: number; y: number; width: number; height: number }) => {
+  findBrowserSession(args.id)?.setBounds(args);
+});
+
 ipcMain.handle('app:popup-menu', (_e, args: { items: { id: string; label: string }[] }) => {
   return new Promise<string | null>((resolve) => {
     let resolved = false;
@@ -581,14 +789,19 @@ ipcMain.handle('app:focus-session', (_e, args: { sessionId: string }) => {
   return { ok: true, state: getState() };
 });
 
-ipcMain.handle('app:kill-session', (_e, args: { sessionId: string }) => {
+function killSessionById(sessionId: string): boolean {
   for (const folder of folders) {
-    const idx = folder.sessions.findIndex((s) => s.id === args.sessionId);
+    const idx = folder.sessions.findIndex((s) => s.id === sessionId);
     if (idx < 0) continue;
     folder.sessions[idx].kill();
     folder.sessions.splice(idx, 1);
-    break;
+    return true;
   }
+  return false;
+}
+
+ipcMain.handle('app:kill-session', (_e, args: { sessionId: string }) => {
+  killSessionById(args.sessionId);
   return { ok: true, state: getState() };
 });
 
@@ -1001,6 +1214,13 @@ ipcMain.handle('app:revoke-trusted-device', (_e, args: { id: string }) => {
   trustedDevices = trustedDevices.filter((d) => d.id !== args.id);
   persist();
   return { ok: true, devices: trustedDevices };
+});
+
+ipcMain.handle('app:get-pasted-images', () => ({ images: listPastedImages() }));
+
+ipcMain.handle('app:delete-pasted-image', (_e, args: { filePath: string }) => {
+  const ok = deletePastedImage(args.filePath);
+  return { ok, images: listPastedImages() };
 });
 
 ipcMain.handle('app:check-for-updates', async () => {

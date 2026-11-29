@@ -33,6 +33,22 @@ html, body {
   overflow: hidden;
 }
 
+#sidebar-resize-handle {
+  width: 4px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background: transparent;
+}
+
+#sidebar-resize-handle:hover,
+#sidebar-resize-handle.dragging {
+  background: #0e639c;
+}
+
+#sidebar.collapsed + #sidebar-resize-handle {
+  display: none;
+}
+
 #sidebar-expand-btn {
   position: fixed;
   top: 10px;
@@ -219,6 +235,11 @@ html, body {
 .row-btn:hover {
   background: #3a3d3e;
   color: #fff;
+}
+
+.row-btn.active {
+  visibility: visible;
+  color: #4fa3ff;
 }
 
 .session-row {
@@ -433,19 +454,64 @@ html, body {
   min-height: 0;
 }
 
-.slot {
+.pane-slot {
   position: relative;
   flex: 1 1 0;
   min-width: 0;
   display: none;
 }
 
-.slot.visible {
+.pane-slot.visible {
   display: block;
 }
 
-#main-body.split #slot-terminal.visible {
-  border-left: 1px solid #333;
+#pane-0 {
+  flex: 1 1 50%;
+}
+
+#pane-1 {
+  flex: 1 1 0;
+}
+
+#main-split-handle {
+  width: 4px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background: #333;
+  display: none;
+}
+
+#main-body.split #main-split-handle {
+  display: block;
+}
+
+#main-split-handle:hover,
+#main-split-handle.dragging {
+  background: #0e639c;
+}
+
+.pane-close-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 5;
+  background: #2d2d2d;
+  border: 1px solid #444;
+  color: #ccc;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 3px;
+}
+
+.pane-close-btn:hover {
+  background: #3a3d3e;
+  color: #fff;
+}
+
+.terminal-pool {
+  display: none;
 }
 
 .pane-empty {
@@ -486,6 +552,69 @@ html, body {
 
 .term-container.visible {
   display: block;
+}
+
+.browser-host {
+  position: absolute;
+  inset: 0;
+  display: none;
+  flex-direction: column;
+}
+
+.browser-host.visible {
+  display: flex;
+}
+
+.browser-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  background: #252526;
+  border-bottom: 1px solid #333;
+}
+
+.browser-nav-btn {
+  background: transparent;
+  border: none;
+  color: #ccc;
+  cursor: pointer;
+  font-size: 14px;
+  padding: 3px 7px;
+  border-radius: 3px;
+  line-height: 1;
+}
+
+.browser-nav-btn:hover {
+  background: #3a3d3e;
+  color: #fff;
+}
+
+.browser-url-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: #1e1e1e;
+  border: 1px solid #444;
+  color: #ddd;
+  font-size: 12px;
+  padding: 5px 9px;
+  border-radius: 4px;
+}
+
+.browser-url-input:focus {
+  outline: none;
+  border-color: #0e639c;
+}
+
+.browser-host.loading .browser-nav-btn:nth-child(3) {
+  animation: status-pulse 1.1s ease-in-out infinite;
+}
+
+.browser-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  background: #1e1e1e;
 }
 
 #files-pane.visible {
@@ -1129,6 +1258,19 @@ html, body {
 
 .search-match-row:hover {
   background: #2a2d2e;
+}
+
+.search-match-row.active {
+  background: #04395e;
+}
+
+.references-panel-title {
+  flex: 1;
+  color: #ccc;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .search-match-line {
@@ -1786,6 +1928,8 @@ html, body {
   padding: 18px;
   width: 760px;
   max-width: 95vw;
+  max-height: 90vh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
 }
@@ -1842,6 +1986,7 @@ html, body {
 #settings-rules {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 6px;
   max-height: 40vh;
   overflow-y: auto;
@@ -1895,6 +2040,7 @@ html, body {
 #settings-devices {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 6px;
   max-height: 25vh;
   overflow-y: auto;
@@ -1919,6 +2065,63 @@ html, body {
 }
 
 .settings-device-revoke:hover {
+  color: #fff;
+}
+
+#settings-uploads-header,
+.settings-upload-row {
+  display: grid;
+  grid-template-columns: 1fr 140px 70px 56px;
+  gap: 6px;
+  align-items: center;
+}
+
+#settings-uploads-header {
+  font-size: 11px;
+  color: #888;
+  padding: 0 2px 4px;
+}
+
+#settings-uploads {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 6px;
+  max-height: 25vh;
+  overflow-y: auto;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: #ddd;
+}
+
+.settings-uploads-empty {
+  color: #888;
+  font-size: 13px;
+  padding: 6px 0;
+}
+
+.settings-upload-row .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-upload-actions {
+  display: flex;
+  gap: 2px;
+  justify-content: flex-end;
+}
+
+.settings-upload-actions button {
+  background: transparent;
+  border: none;
+  color: #999;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 4px;
+}
+
+.settings-upload-actions button:hover {
   color: #fff;
 }
 

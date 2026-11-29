@@ -60,6 +60,14 @@ export interface SessionSnapshot {
   attention: boolean;
 }
 
+export interface BrowserSessionSnapshot {
+  id: string;
+  folderId: string;
+  name: string;
+  url: string;
+  loading: boolean;
+}
+
 export interface FolderSnapshot {
   id: string;
   name: string;
@@ -68,6 +76,7 @@ export interface FolderSnapshot {
   lastShell?: ShellType;
   archived: boolean;
   sessions: SessionSnapshot[];
+  browserSessions: BrowserSessionSnapshot[];
 }
 
 export interface AppState {

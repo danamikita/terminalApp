@@ -31,6 +31,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, '..');
@@ -91,6 +92,54 @@ async function run(line) {
       } else {
         await page.mouse.click(box.x, box.y);
         console.log('mouseclick', arg, '->', JSON.stringify(box));
+      }
+      break;
+    }
+    case 'drag': {
+      // Real OS-level mousedown -> mousemove(s) -> mouseup, dragging from one
+      // element's center to a target clientX/clientY. Unlike dispatching a
+      // MouseEvent straight at window, this goes through real hit-testing at
+      // each intermediate point, so it's affected by any element's own
+      // mousemove/mouseup handlers (e.g. xterm's text-selection logic) the
+      // same way a real user drag would be.
+      const [sel, toX, toY] = arg.split(/\s+/);
+      const box = await page.evaluate((s) => {
+        const el = document.querySelector(s);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      }, sel);
+      if (!box) {
+        console.log('drag', arg, '-> NOT_FOUND');
+        break;
+      }
+      await page.mouse.move(box.x, box.y);
+      await page.mouse.down();
+      const steps = 12;
+      const x1 = Number(toX), y1 = Number(toY) || box.y;
+      for (let i = 1; i <= steps; i++) {
+        await page.mouse.move(box.x + ((x1 - box.x) * i) / steps, box.y + ((y1 - box.y) * i) / steps);
+      }
+      await page.mouse.up();
+      console.log('drag', arg, '-> ok from', JSON.stringify(box), 'to', x1, y1);
+      break;
+    }
+    case 'wheel': {
+      // Real trusted wheel input over an element's center (synthetic WheelEvents
+      // dispatched via `eval` don't trigger native scroll in Chromium).
+      const [sel, deltaY] = arg.split(/\s+(?=[^\s]+$)/);
+      const box = await page.evaluate((s) => {
+        const el = document.querySelector(s);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      }, sel);
+      if (!box) {
+        console.log('wheel', arg, '-> NOT_FOUND');
+      } else {
+        await page.mouse.move(box.x, box.y);
+        await page.mouse.wheel(0, Number(deltaY) || 0);
+        console.log('wheel', arg, '-> ok');
       }
       break;
     }
@@ -159,5 +208,23 @@ try {
     new Promise((_, reject) => setTimeout(() => reject(new Error('close timeout')), 5_000)),
   ]);
 } catch {
-  app.process()?.kill();
+  // A lone `kill()` on the main process only signals that one PID -- its
+  // GPU/utility/renderer helper processes (one per embedded browser-session
+  // WebContentsView, notably) aren't in the same console/job the way a
+  // normal child process tree would be, so they're left running as orphans.
+  // `taskkill /T` kills the whole process tree in one shot.
+  const pid = app.process()?.pid;
+  if (pid && process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    } catch {
+      // already gone, or taskkill itself failed -- nothing more to do
+    }
+  } else {
+    app.process()?.kill();
+  }
 }
+// Playwright can leave its CDP transport's handles open after a force-kill
+// above, which would otherwise keep this process alive indefinitely instead
+// of exiting once the stdin loop above ends.
+process.exit(0);

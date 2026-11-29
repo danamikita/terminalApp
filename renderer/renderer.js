@@ -10,14 +10,20 @@ let state = { folders: [] };
 const collapsed = new Set();
 let archivedExpanded = false;
 const sessionTerms = new Map(); // sessionId -> { term, fitAddon, container }
+const browserHosts = new Map(); // browserSessionId -> { container, urlInput, viewportEl, backBtn, fwdBtn }
 
 const folderBrowseDir = new Map(); // folderId -> last-browsed directory (sticky)
 const gitInfo = new Map(); // folderId -> GitInfo
 const ideMatches = new Map(); // folderId -> [{ ruleId, label, fileName }]
 let filesPanelState = null; // null | { folderId, view: 'files'|'git' }
 let activeSessionId = null;
-let singleModeShowing = 'placeholder'; // 'placeholder' | 'files' | 'session' -- which slot wins when not split
-let splitMode = false;
+// panes[0] is always visible (the primary pane); panes[1] is visible only while splitOn.
+// Each pane is { kind: 'empty' } | { kind: 'files' } | { kind: 'session', sessionId } |
+// { kind: 'browser', browserId }. 'files' means "whatever filesPanelState currently
+// points at" -- there's only one files/git browsing context, so at most one pane
+// may hold kind 'files' at a time.
+const panes = [{ kind: 'empty' }, { kind: 'empty' }];
+let splitOn = false;
 
 const folderListEl = document.getElementById('folder-list');
 const terminalsEl = document.getElementById('terminals');
@@ -27,18 +33,18 @@ const cloneRepoBtn = document.getElementById('clone-repo-btn');
 const sidebarEl = document.getElementById('sidebar');
 const sidebarCollapseBtn = document.getElementById('sidebar-collapse-btn');
 const sidebarExpandBtn = document.getElementById('sidebar-expand-btn');
+const sidebarResizeHandleEl = document.getElementById('sidebar-resize-handle');
 
 const mainBodyEl = document.getElementById('main-body');
-const slotFilesEl = document.getElementById('slot-files');
-const slotTerminalEl = document.getElementById('slot-terminal');
-const filesEmptyEl = document.getElementById('files-empty');
-const terminalEmptyEl = document.getElementById('terminal-empty');
+const paneEls = [document.getElementById('pane-0'), document.getElementById('pane-1')];
+const paneEmptyEls = [document.getElementById('pane-0-empty'), document.getElementById('pane-1-empty')];
+const pane1CloseBtn = document.getElementById('pane-1-close-btn');
+const mainSplitHandleEl = document.getElementById('main-split-handle');
 const filesPaneEl = document.getElementById('files-pane');
 const filesTreeBreadcrumbEl = document.getElementById('files-tree-breadcrumb');
 const filesTreeBodyEl = document.getElementById('files-tree-body');
 const filesSearchToggleBtn = document.getElementById('files-search-toggle');
 const gitPanelEl = document.getElementById('git-panel');
-const splitToggleBtn = document.getElementById('split-toggle');
 const autoResumeToggleBtn = document.getElementById('auto-resume-toggle');
 const checkUpdateBtn = document.getElementById('check-update-btn');
 const webDriverToggleBtn = document.getElementById('web-driver-toggle');
@@ -62,6 +68,7 @@ const settingsSaveBtn = document.getElementById('settings-save');
 const settingsDefaultShellSelect = document.getElementById('settings-default-shell');
 const settingsEditorThemeSelect = document.getElementById('settings-editor-theme');
 const settingsDevicesEl = document.getElementById('settings-devices');
+const settingsUploadsEl = document.getElementById('settings-uploads');
 
 const overlay = document.getElementById('modal-overlay');
 const modalLabel = document.getElementById('modal-label');
@@ -304,6 +311,15 @@ function renderSidebar() {
     });
     actions.appendChild(newBtn);
 
+    const newBrowserBtn = el('button', 'row-btn', '+🌐');
+    newBrowserBtn.title = 'New Chrome session';
+    newBrowserBtn.dataset.testid = 'new-browser-btn';
+    newBrowserBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      createBrowserSessionInFolder(folder);
+    });
+    actions.appendChild(newBrowserBtn);
+
     const archiveBtn = el('button', 'row-btn', '🗄');
     archiveBtn.dataset.testid = 'archive-folder-btn';
     archiveBtn.title = 'Archive folder';
@@ -349,12 +365,23 @@ function renderSidebar() {
       const filesRow = el('div', 'session-row');
       filesRow.dataset.testid = 'files-row';
       filesRow.dataset.folderId = folder.id;
-      if (filesPanelState && filesPanelState.folderId === folder.id && filesPanelState.view === 'files' && (splitMode || singleModeShowing === 'files')) {
+      if (filesPanelState && filesPanelState.folderId === folder.id && filesPanelState.view === 'files' && anyPaneShows('files')) {
         filesRow.classList.add('selected');
       }
       filesRow.appendChild(el('span', 'status-dot', '📂'));
       filesRow.appendChild(el('span', 'session-name', 'Files'));
       filesRow.addEventListener('click', () => openFilesForFolder(folder));
+
+      const filesSplitBtn = el('button', 'row-btn', '⬒');
+      filesSplitBtn.dataset.testid = 'split-files-btn';
+      filesSplitBtn.title = 'Open Files in a split pane';
+      filesSplitBtn.classList.toggle('active', splitOn && panes[1].kind === 'files' && filesPanelState && filesPanelState.view === 'files');
+      filesSplitBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        splitFilesForFolder(folder);
+      });
+      filesRow.appendChild(filesSplitBtn);
+
       folderListEl.appendChild(filesRow);
 
       const info = gitInfo.get(folder.id);
@@ -362,12 +389,23 @@ function renderSidebar() {
         const gitRow = el('div', 'session-row');
         gitRow.dataset.testid = 'git-row';
         gitRow.dataset.folderId = folder.id;
-        if (filesPanelState && filesPanelState.folderId === folder.id && filesPanelState.view === 'git' && (splitMode || singleModeShowing === 'files')) {
+        if (filesPanelState && filesPanelState.folderId === folder.id && filesPanelState.view === 'git' && anyPaneShows('files')) {
           gitRow.classList.add('selected');
         }
         gitRow.appendChild(el('span', 'status-dot', '🌿'));
         gitRow.appendChild(el('span', 'session-name', 'Git'));
         gitRow.addEventListener('click', () => openGitForFolder(folder));
+
+        const gitSplitBtn = el('button', 'row-btn', '⬒');
+        gitSplitBtn.dataset.testid = 'split-git-btn';
+        gitSplitBtn.title = 'Open Git in a split pane';
+        gitSplitBtn.classList.toggle('active', splitOn && panes[1].kind === 'files' && filesPanelState && filesPanelState.view === 'git');
+        gitSplitBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          splitGitForFolder(folder);
+        });
+        gitRow.appendChild(gitSplitBtn);
+
         folderListEl.appendChild(gitRow);
       }
 
@@ -378,7 +416,7 @@ function renderSidebar() {
         sRow.dataset.status = session.status;
         sRow.dataset.activity = session.activity;
         sRow.dataset.attention = String(!!session.attention);
-        if (session.id === activeSessionId && (splitMode || singleModeShowing === 'session')) {
+        if (sessionPaneIndex(session.id) !== -1) {
           sRow.classList.add('selected');
         }
 
@@ -396,6 +434,16 @@ function renderSidebar() {
           info.appendChild(sub);
         }
         sRow.appendChild(info);
+
+        const splitBtn = el('button', 'row-btn', '⬒');
+        splitBtn.dataset.testid = 'split-session-btn';
+        splitBtn.title = 'Open in a split pane alongside the current one';
+        splitBtn.classList.toggle('active', sessionPaneIndex(session.id) === 1);
+        splitBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          splitSession(session.id);
+        });
+        sRow.appendChild(splitBtn);
 
         const renameBtn = el('button', 'row-btn', '✎');
         renameBtn.dataset.testid = 'rename-session-btn';
@@ -417,6 +465,57 @@ function renderSidebar() {
 
         sRow.addEventListener('click', () => selectSession(session.id));
         folderListEl.appendChild(sRow);
+      }
+
+      for (const bs of folder.browserSessions) {
+        const bRow = el('div', 'session-row');
+        bRow.dataset.testid = 'browser-row';
+        bRow.dataset.browserId = bs.id;
+        if (browserPaneIndex(bs.id) !== -1) {
+          bRow.classList.add('selected');
+        }
+
+        const dot = el('span', 'status-dot', bs.loading ? '◐' : '🌐');
+        dot.title = bs.loading ? 'Loading…' : bs.url;
+        bRow.appendChild(dot);
+
+        const info = el('div', 'session-info');
+        info.appendChild(el('span', 'session-name', bs.name));
+        const sub = el('span', 'session-sub', bs.url);
+        sub.title = bs.url;
+        info.appendChild(sub);
+        bRow.appendChild(info);
+
+        const splitBtn = el('button', 'row-btn', '⬒');
+        splitBtn.dataset.testid = 'split-browser-btn';
+        splitBtn.title = 'Open in a split pane alongside the current one';
+        splitBtn.classList.toggle('active', browserPaneIndex(bs.id) === 1);
+        splitBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          splitBrowserSession(bs.id);
+        });
+        bRow.appendChild(splitBtn);
+
+        const renameBtn = el('button', 'row-btn', '✎');
+        renameBtn.dataset.testid = 'rename-browser-btn';
+        renameBtn.title = 'Rename browser session';
+        renameBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          renameBrowserSession(bs);
+        });
+        bRow.appendChild(renameBtn);
+
+        const killBtn = el('button', 'row-btn', '✕');
+        killBtn.dataset.testid = 'kill-browser-btn';
+        killBtn.title = 'Close browser session';
+        killBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          killBrowserSession(bs.id);
+        });
+        bRow.appendChild(killBtn);
+
+        bRow.addEventListener('click', () => selectBrowserSession(bs.id));
+        folderListEl.appendChild(bRow);
       }
     }
   }
@@ -464,6 +563,22 @@ function renderSidebar() {
         row.appendChild(actions);
         folderListEl.appendChild(row);
       }
+    }
+  }
+
+  syncBrowserHosts();
+}
+
+// Pushes each browser session's live url/title from `state` into its host's
+// address bar -- skipped while that input has focus so it doesn't clobber
+// whatever the user is in the middle of typing.
+function syncBrowserHosts() {
+  for (const folder of state.folders) {
+    for (const bs of folder.browserSessions) {
+      const host = browserHosts.get(bs.id);
+      if (!host) continue;
+      if (document.activeElement !== host.urlInput) host.urlInput.value = bs.url;
+      host.container.classList.toggle('loading', !!bs.loading);
     }
   }
 }
@@ -529,33 +644,181 @@ folderListEl.addEventListener('drop', async (ev) => {
   renderSidebar();
 });
 
+// Pane model: panes[0] (primary) is always visible; panes[1] (secondary) only
+// while splitOn. Each is { kind: 'empty' } | { kind: 'files' } | { kind: 'session', sessionId }.
+// 'files' means "whatever filesPanelState currently points at" -- there's only
+// one shared files/git browsing context (singleton DOM: the tree, tabs, Monaco
+// host, git panel), so it can only live in one pane at a time.
+function paneEquals(a, b) {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'session') return a.sessionId === b.sessionId;
+  if (a.kind === 'browser') return a.browserId === b.browserId;
+  return true;
+}
+
+function anyPaneShows(kind) {
+  return panes[0].kind === kind || (splitOn && panes[1].kind === kind);
+}
+
+function sessionPaneIndex(sessionId) {
+  if (panes[0].kind === 'session' && panes[0].sessionId === sessionId) return 0;
+  if (splitOn && panes[1].kind === 'session' && panes[1].sessionId === sessionId) return 1;
+  return -1;
+}
+
+function browserPaneIndex(browserId) {
+  if (panes[0].kind === 'browser' && panes[0].browserId === browserId) return 0;
+  if (splitOn && panes[1].kind === 'browser' && panes[1].browserId === browserId) return 1;
+  return -1;
+}
+
+function syncActiveSessionId() {
+  activeSessionId = panes[0].kind === 'session' ? panes[0].sessionId
+    : (splitOn && panes[1].kind === 'session') ? panes[1].sessionId
+    : null;
+}
+
+// Puts `pane` in the primary slot (replacing whatever was there). If it was
+// already open in the split slot, the split collapses rather than showing
+// the same thing twice.
+function setPrimaryPane(pane) {
+  if (splitOn && paneEquals(pane, panes[1])) {
+    panes[1] = { kind: 'empty' };
+    splitOn = false;
+  }
+  panes[0] = pane;
+  syncActiveSessionId();
+  applyLayout();
+}
+
+// Opens `pane` side by side with the primary pane. Clicking the same thing
+// that's already split open closes the split again (toggle); splitting
+// something already showing in the primary pane is a no-op (nothing to gain
+// by showing it twice).
+function toggleSplitPane(pane) {
+  if (splitOn && paneEquals(pane, panes[1])) {
+    panes[1] = { kind: 'empty' };
+    splitOn = false;
+  } else if (paneEquals(pane, panes[0])) {
+    return;
+  } else {
+    panes[1] = pane;
+    splitOn = true;
+  }
+  syncActiveSessionId();
+  applyLayout();
+  renderSidebar();
+}
+
+// Clears any pane currently pointing at something `matches` -- used when the
+// thing a pane was showing goes away (a session is killed, a folder is removed).
+function clearPaneReferences(matches) {
+  if (matches(panes[0])) panes[0] = { kind: 'empty' };
+  if (matches(panes[1])) {
+    panes[1] = { kind: 'empty' };
+    splitOn = false;
+  }
+  syncActiveSessionId();
+}
+
 function applyLayout() {
-  mainBodyEl.classList.toggle('split', splitMode);
+  mainBodyEl.classList.toggle('split', splitOn);
+  paneEls[0].classList.add('visible');
+  paneEls[1].classList.toggle('visible', splitOn);
 
-  const filesSlotVisible = splitMode || singleModeShowing === 'files';
-  const terminalSlotVisible = splitMode || singleModeShowing === 'session' || singleModeShowing === 'placeholder';
+  for (let i = 0; i < 2; i++) {
+    paneEmptyEls[i].classList.toggle('visible', (i === 0 || splitOn) && panes[i].kind === 'empty');
+  }
 
-  slotFilesEl.classList.toggle('visible', filesSlotVisible);
-  slotTerminalEl.classList.toggle('visible', terminalSlotVisible);
-
-  const hasFiles = filesPanelState !== null;
-  filesEmptyEl.classList.toggle('visible', !hasFiles);
+  const filesPaneIndex = panes[0].kind === 'files' ? 0 : (splitOn && panes[1].kind === 'files' ? 1 : -1);
+  const hasFiles = filesPanelState !== null && filesPaneIndex !== -1;
+  if (filesPaneIndex !== -1) {
+    paneEls[filesPaneIndex].appendChild(filesPaneEl);
+    paneEls[filesPaneIndex].appendChild(gitPanelEl);
+  }
   filesPaneEl.classList.toggle('visible', hasFiles && filesPanelState.view === 'files');
   gitPanelEl.classList.toggle('visible', hasFiles && filesPanelState.view === 'git');
 
-  const hasSession = activeSessionId !== null;
-  terminalEmptyEl.classList.toggle('visible', !hasSession);
+  const paneSessionIds = [
+    panes[0].kind === 'session' ? panes[0].sessionId : null,
+    splitOn && panes[1].kind === 'session' ? panes[1].sessionId : null,
+  ];
   for (const [id, entry] of sessionTerms) {
-    entry.container.classList.toggle('visible', hasSession && id === activeSessionId);
+    const idx = paneSessionIds.indexOf(id);
+    if (idx !== -1) {
+      paneEls[idx].appendChild(entry.container);
+      entry.container.classList.add('visible');
+    } else {
+      terminalsEl.appendChild(entry.container);
+      entry.container.classList.remove('visible');
+    }
   }
 
-  if (hasSession && terminalSlotVisible) {
-    const entry = sessionTerms.get(activeSessionId);
+  for (let i = 0; i < 2; i++) {
+    if (paneSessionIds[i] === null) continue;
+    const entry = sessionTerms.get(paneSessionIds[i]);
+    if (!entry) continue;
     requestAnimationFrame(() => {
       entry.fitAddon.fit();
-      entry.term.focus();
-      ipcRenderer.send('session:resize', { sessionId: activeSessionId, cols: entry.term.cols, rows: entry.term.rows });
+      if (i === 0) entry.term.focus();
+      ipcRenderer.send('session:resize', { sessionId: paneSessionIds[i], cols: entry.term.cols, rows: entry.term.rows });
     });
+  }
+
+  const paneBrowserIds = [
+    panes[0].kind === 'browser' ? panes[0].browserId : null,
+    splitOn && panes[1].kind === 'browser' ? panes[1].browserId : null,
+  ];
+  for (const [id, host] of browserHosts) {
+    const idx = paneBrowserIds.indexOf(id);
+    if (idx !== -1) {
+      paneEls[idx].appendChild(host.container);
+      host.container.classList.add('visible');
+    } else {
+      terminalsEl.appendChild(host.container);
+      host.container.classList.remove('visible');
+    }
+  }
+
+  requestAnimationFrame(reportBrowserBounds);
+}
+
+// Every overlay (rename/settings/commit/branch/clone/new-session/quick-open/...)
+// toggles a shared `.hidden` class on an element whose id ends in "-overlay".
+// A WebContentsView renders as a native layer above ALL of this window's DOM
+// (including centered modal overlays), so while any of them is open every
+// embedded browser pane must be pushed off-screen or it'll paint over the
+// modal. Watching that one class generically means a brand new overlay added
+// later is covered for free, with no per-modal wiring.
+const overlayEls = [...document.querySelectorAll('[id$="-overlay"]')];
+function anyOverlayOpen() {
+  return overlayEls.some((el) => !el.classList.contains('hidden'));
+}
+new MutationObserver(reportBrowserBounds).observe(document.body, {
+  attributes: true,
+  attributeFilter: ['class'],
+  subtree: true,
+});
+
+// Tells the main process exactly where (if anywhere) each embedded browser
+// pane's native view should be drawn. Called after every layout change and
+// continuously while the split divider or sidebar is being dragged, so the
+// view tracks the pane's on-screen rect instead of lagging a frame behind.
+// Matches src/browser-session.ts's OFFSCREEN_BOUNDS -- real size (so the view
+// keeps rendering and stays capturable via the MCP bridge even while no pane
+// is showing it), just moved off the visible window area.
+const OFFSCREEN_BOUNDS = { x: -10000, y: 0, width: 1280, height: 800 };
+
+function reportBrowserBounds() {
+  const blocked = anyOverlayOpen();
+  for (const [id, host] of browserHosts) {
+    const idx = blocked ? -1 : browserPaneIndex(id);
+    if (idx === -1) {
+      ipcRenderer.send('app:set-browser-bounds', { id, ...OFFSCREEN_BOUNDS });
+      continue;
+    }
+    const rect = host.viewportEl.getBoundingClientRect();
+    ipcRenderer.send('app:set-browser-bounds', { id, x: rect.x, y: rect.y, width: rect.width, height: rect.height });
   }
 }
 
@@ -672,12 +935,118 @@ function ensureTerminalForSession(sessionId) {
 }
 
 function selectSession(sessionId) {
-  activeSessionId = sessionId;
-  singleModeShowing = 'session';
   ensureTerminalForSession(sessionId);
-  applyLayout();
+  setPrimaryPane({ kind: 'session', sessionId });
   renderSidebar();
   ipcRenderer.invoke('app:focus-session', { sessionId }).then((res) => {
+    state = res.state;
+    renderSidebar();
+  });
+}
+
+// Opens `sessionId` in the split pane alongside whatever's in the primary
+// pane -- the "run a command in one session while watching another" case.
+function splitSession(sessionId) {
+  ensureTerminalForSession(sessionId);
+  toggleSplitPane({ kind: 'session', sessionId });
+}
+
+// Builds the DOM for one embedded "Chrome session" pane: a small toolbar
+// (back/forward/reload/stop + address bar) above an otherwise-empty viewport
+// div. The viewport div is never drawn into directly -- its on-screen rect is
+// just what main.ts positions the real WebContentsView over (see
+// reportBrowserBounds). It lives in the shared `terminals` pool when not
+// assigned to a visible pane, same as an inactive terminal container.
+function ensureBrowserHost(browserId) {
+  if (browserHosts.has(browserId)) return browserHosts.get(browserId);
+
+  const container = el('div', 'browser-host');
+  const toolbar = el('div', 'browser-toolbar');
+
+  const backBtn = el('button', 'browser-nav-btn', '←');
+  backBtn.title = 'Back';
+  backBtn.addEventListener('click', () => ipcRenderer.invoke('app:browser-nav', { id: browserId, action: 'back' }));
+  toolbar.appendChild(backBtn);
+
+  const fwdBtn = el('button', 'browser-nav-btn', '→');
+  fwdBtn.title = 'Forward';
+  fwdBtn.addEventListener('click', () => ipcRenderer.invoke('app:browser-nav', { id: browserId, action: 'forward' }));
+  toolbar.appendChild(fwdBtn);
+
+  const reloadBtn = el('button', 'browser-nav-btn', '⟳');
+  reloadBtn.title = 'Reload';
+  reloadBtn.addEventListener('click', () => ipcRenderer.invoke('app:browser-nav', { id: browserId, action: 'reload' }));
+  toolbar.appendChild(reloadBtn);
+
+  const urlInput = document.createElement('input');
+  urlInput.type = 'text';
+  urlInput.className = 'browser-url-input';
+  urlInput.spellcheck = false;
+  urlInput.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Enter') return;
+    ipcRenderer.invoke('app:browser-navigate', { id: browserId, url: urlInput.value }).then((res) => {
+      state = res.state;
+    });
+    urlInput.blur();
+  });
+  toolbar.appendChild(urlInput);
+
+  container.appendChild(toolbar);
+
+  const viewportEl = el('div', 'browser-viewport');
+  container.appendChild(viewportEl);
+
+  terminalsEl.appendChild(container);
+
+  const host = { container, urlInput, viewportEl, backBtn, fwdBtn };
+  browserHosts.set(browserId, host);
+  return host;
+}
+
+function selectBrowserSession(browserId) {
+  ensureBrowserHost(browserId);
+  setPrimaryPane({ kind: 'browser', browserId });
+  renderSidebar();
+}
+
+// Opens `browserId` in the split pane alongside whatever's in the primary
+// pane -- a Chrome session next to the Claude Code session guiding you through it.
+function splitBrowserSession(browserId) {
+  ensureBrowserHost(browserId);
+  toggleSplitPane({ kind: 'browser', browserId });
+}
+
+async function createBrowserSessionInFolder(folder) {
+  const res = await ipcRenderer.invoke('app:create-browser-session', { folderId: folder.id });
+  state = res.state;
+  if (!res.ok) {
+    alert(res.error);
+    renderSidebar();
+    return;
+  }
+  collapsed.delete(folder.id);
+  selectBrowserSession(res.browserSessionId);
+}
+
+async function killBrowserSession(browserId) {
+  const res = await ipcRenderer.invoke('app:kill-browser-session', { id: browserId });
+  state = res.state;
+
+  const host = browserHosts.get(browserId);
+  if (host) {
+    host.container.remove();
+    browserHosts.delete(browserId);
+  }
+  clearPaneReferences((p) => p.kind === 'browser' && p.browserId === browserId);
+
+  applyLayout();
+  renderSidebar();
+}
+
+function renameBrowserSession(browserSession) {
+  openModal('Rename browser session:', browserSession.name, async (value) => {
+    if (value === null) return;
+    const res = await ipcRenderer.invoke('app:rename-browser-session', { id: browserSession.id, name: value });
     state = res.state;
     renderSidebar();
   });
@@ -691,11 +1060,22 @@ function openFilesForFolder(folder) {
 function showFilesListing(folder, dirPath) {
   filesPanelState = { folderId: folder.id, view: 'files' };
   folderBrowseDir.set(folder.id, dirPath);
-  singleModeShowing = 'files';
-  applyLayout();
+  setPrimaryPane({ kind: 'files' });
   renderSidebar();
   renderFilesTree(folder);
   showFilesTabsFor(folder);
+}
+
+// Splits the folder's Files view open alongside whatever's primary.
+function splitFilesForFolder(folder) {
+  const dir = folderBrowseDir.get(folder.id) || folder.path;
+  filesPanelState = { folderId: folder.id, view: 'files' };
+  folderBrowseDir.set(folder.id, dir);
+  toggleSplitPane({ kind: 'files' });
+  if (anyPaneShows('files')) {
+    renderFilesTree(folder);
+    showFilesTabsFor(folder);
+  }
 }
 
 // Renders the left-hand tree column: breadcrumb + search toggle in the
@@ -705,9 +1085,11 @@ function showFilesListing(folder, dirPath) {
 function renderFilesTree(folder) {
   const dirPath = folderBrowseDir.get(folder.id) || folder.path;
   filesTreeBreadcrumbEl.textContent = dirPath;
-  const searching = searchPanelState && searchPanelState.folderId === folder.id;
+  const referencing = referencesPanelState && referencesPanelState.folderId === folder.id;
+  const searching = !referencing && searchPanelState && searchPanelState.folderId === folder.id;
   filesSearchToggleBtn.classList.toggle('active', !!searching);
-  if (searching) renderSearchPanel(folder);
+  if (referencing) renderReferencesPanel(folder);
+  else if (searching) renderSearchPanel(folder);
   else renderFileBrowserContents(folder, dirPath);
 }
 
@@ -870,10 +1252,7 @@ async function killSession(sessionId) {
     entry.container.remove();
     sessionTerms.delete(sessionId);
   }
-  if (activeSessionId === sessionId) {
-    activeSessionId = null;
-    if (singleModeShowing === 'session') singleModeShowing = 'placeholder';
-  }
+  clearPaneReferences((p) => p.kind === 'session' && p.sessionId === sessionId);
 
   applyLayout();
   renderSidebar();
@@ -903,15 +1282,13 @@ async function removeFolder(folder) {
 
   if (filesPanelState && filesPanelState.folderId === folder.id) {
     filesPanelState = null;
-    if (singleModeShowing === 'files') singleModeShowing = 'placeholder';
+    clearPaneReferences((p) => p.kind === 'files');
   }
   if (gitPanelState && gitPanelState.folderId === folder.id) {
     gitPanelState = null;
   }
-  if (activeSessionId && folder.sessions.some((s) => s.id === activeSessionId)) {
-    activeSessionId = null;
-    if (singleModeShowing === 'session') singleModeShowing = 'placeholder';
-  }
+  clearPaneReferences((p) => p.kind === 'session' && folder.sessions.some((s) => s.id === p.sessionId));
+  clearPaneReferences((p) => p.kind === 'browser' && folder.browserSessions.some((b) => b.id === p.browserId));
 
   for (const session of folder.sessions) {
     const entry = sessionTerms.get(session.id);
@@ -919,6 +1296,13 @@ async function removeFolder(folder) {
       entry.term.dispose();
       entry.container.remove();
       sessionTerms.delete(session.id);
+    }
+  }
+  for (const bs of folder.browserSessions) {
+    const host = browserHosts.get(bs.id);
+    if (host) {
+      host.container.remove();
+      browserHosts.delete(bs.id);
     }
   }
 
@@ -933,15 +1317,13 @@ async function archiveFolder(folder) {
 
   if (filesPanelState && filesPanelState.folderId === folder.id) {
     filesPanelState = null;
-    if (singleModeShowing === 'files') singleModeShowing = 'placeholder';
+    clearPaneReferences((p) => p.kind === 'files');
   }
   if (gitPanelState && gitPanelState.folderId === folder.id) {
     gitPanelState = null;
   }
-  if (activeSessionId && folder.sessions.some((s) => s.id === activeSessionId)) {
-    activeSessionId = null;
-    if (singleModeShowing === 'session') singleModeShowing = 'placeholder';
-  }
+  clearPaneReferences((p) => p.kind === 'session' && folder.sessions.some((s) => s.id === p.sessionId));
+  clearPaneReferences((p) => p.kind === 'browser' && folder.browserSessions.some((b) => b.id === p.browserId));
 
   applyLayout();
   renderSidebar();
@@ -1099,28 +1481,113 @@ newFolderBtn.addEventListener('click', async () => {
   });
 });
 
-splitToggleBtn.addEventListener('click', () => {
-  splitMode = !splitMode;
-  splitToggleBtn.classList.toggle('active', splitMode);
+pane1CloseBtn.addEventListener('click', () => {
+  panes[1] = { kind: 'empty' };
+  splitOn = false;
+  syncActiveSessionId();
   applyLayout();
+  renderSidebar();
 });
+
+// Re-fits (and tells the pty/embedded view about) every session currently
+// showing in a visible pane -- used after anything that changes the panes'
+// on-screen size (sidebar collapse/resize, window resize, split-divider drag).
+function refitVisibleSessionPanes() {
+  for (let i = 0; i < 2; i++) {
+    if (i === 1 && !splitOn) continue;
+    if (panes[i].kind !== 'session') continue;
+    const entry = sessionTerms.get(panes[i].sessionId);
+    if (!entry) continue;
+    entry.fitAddon.fit();
+    ipcRenderer.send('session:resize', { sessionId: panes[i].sessionId, cols: entry.term.cols, rows: entry.term.rows });
+  }
+  reportBrowserBounds();
+}
 
 function setSidebarCollapsed(collapsed) {
   sidebarEl.classList.toggle('collapsed', collapsed);
   sidebarExpandBtn.classList.toggle('visible', collapsed);
-  requestAnimationFrame(() => {
-    if (activeSessionId) {
-      const entry = sessionTerms.get(activeSessionId);
-      if (entry) {
-        entry.fitAddon.fit();
-        ipcRenderer.send('session:resize', { sessionId: activeSessionId, cols: entry.term.cols, rows: entry.term.rows });
-      }
-    }
-  });
+  requestAnimationFrame(refitVisibleSessionPanes);
 }
 
 sidebarCollapseBtn.addEventListener('click', () => setSidebarCollapsed(true));
 sidebarExpandBtn.addEventListener('click', () => setSidebarCollapsed(false));
+
+const SIDEBAR_WIDTH_KEY = 'sidebarWidth';
+const SIDEBAR_WIDTH_MIN = 180;
+
+function sidebarWidthMax() {
+  return Math.max(SIDEBAR_WIDTH_MIN, window.innerWidth - 300);
+}
+
+(function initSidebarResize() {
+  const saved = parseInt(localStorage.getItem(SIDEBAR_WIDTH_KEY), 10);
+  if (Number.isFinite(saved)) {
+    sidebarEl.style.width = `${Math.min(sidebarWidthMax(), Math.max(SIDEBAR_WIDTH_MIN, saved))}px`;
+  }
+
+  // Pointer capture (not plain mousedown/mousemove/mouseup) so the drag keeps
+  // tracking even once the cursor leaves the window bounds while widening the
+  // sidebar -- without it, mousemove/mouseup silently stop firing the moment
+  // the cursor crosses the window edge, which made rightward drags die early.
+  sidebarResizeHandleEl.addEventListener('pointerdown', (e) => {
+    sidebarResizeHandleEl.setPointerCapture(e.pointerId);
+    sidebarResizeHandleEl.classList.add('dragging');
+    document.body.style.cursor = 'col-resize';
+    e.preventDefault();
+  });
+
+  sidebarResizeHandleEl.addEventListener('pointermove', (e) => {
+    if (!sidebarResizeHandleEl.hasPointerCapture(e.pointerId)) return;
+    const width = Math.min(sidebarWidthMax(), Math.max(SIDEBAR_WIDTH_MIN, e.clientX));
+    sidebarEl.style.width = `${width}px`;
+    reportBrowserBounds();
+  });
+
+  sidebarResizeHandleEl.addEventListener('pointerup', (e) => {
+    if (!sidebarResizeHandleEl.hasPointerCapture(e.pointerId)) return;
+    sidebarResizeHandleEl.releasePointerCapture(e.pointerId);
+    sidebarResizeHandleEl.classList.remove('dragging');
+    document.body.style.cursor = '';
+    localStorage.setItem(SIDEBAR_WIDTH_KEY, parseInt(sidebarEl.style.width, 10));
+    refitVisibleSessionPanes();
+  });
+})();
+
+const PANE_SPLIT_FRACTION_KEY = 'paneSplitFraction';
+const PANE_MIN_PX = 160;
+
+(function initPaneSplitResize() {
+  const saved = parseFloat(localStorage.getItem(PANE_SPLIT_FRACTION_KEY));
+  if (Number.isFinite(saved)) {
+    paneEls[0].style.flexBasis = `${Math.min(0.85, Math.max(0.15, saved)) * 100}%`;
+  }
+
+  mainSplitHandleEl.addEventListener('pointerdown', (e) => {
+    mainSplitHandleEl.setPointerCapture(e.pointerId);
+    mainSplitHandleEl.classList.add('dragging');
+    document.body.style.cursor = 'col-resize';
+    e.preventDefault();
+  });
+
+  mainSplitHandleEl.addEventListener('pointermove', (e) => {
+    if (!mainSplitHandleEl.hasPointerCapture(e.pointerId)) return;
+    const rect = mainBodyEl.getBoundingClientRect();
+    const px = Math.min(rect.width - PANE_MIN_PX, Math.max(PANE_MIN_PX, e.clientX - rect.left));
+    paneEls[0].style.flexBasis = `${(px / rect.width) * 100}%`;
+    reportBrowserBounds();
+  });
+
+  mainSplitHandleEl.addEventListener('pointerup', (e) => {
+    if (!mainSplitHandleEl.hasPointerCapture(e.pointerId)) return;
+    mainSplitHandleEl.releasePointerCapture(e.pointerId);
+    mainSplitHandleEl.classList.remove('dragging');
+    document.body.style.cursor = '';
+    const rect = mainBodyEl.getBoundingClientRect();
+    localStorage.setItem(PANE_SPLIT_FRACTION_KEY, paneEls[0].getBoundingClientRect().width / rect.width);
+    refitVisibleSessionPanes();
+  });
+})();
 
 function applyAutoResumeButton() {
   autoResumeToggleBtn.classList.toggle('active', !!state.autoResume);
@@ -1304,6 +1771,58 @@ function renderSettingsDevices() {
   }
 }
 
+let pastedImagesList = [];
+
+function formatFileSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function renderSettingsUploads() {
+  settingsUploadsEl.innerHTML = '';
+  if (pastedImagesList.length === 0) {
+    settingsUploadsEl.appendChild(el('div', 'settings-uploads-empty', 'No uploaded files yet.'));
+    return;
+  }
+  for (const image of pastedImagesList) {
+    const row = el('div', 'settings-upload-row');
+    const nameEl = el('span', 'name', image.name);
+    nameEl.title = image.path;
+    row.appendChild(nameEl);
+    row.appendChild(el('span', '', formatTimestamp(image.mtimeMs)));
+    row.appendChild(el('span', '', formatFileSize(image.sizeBytes)));
+
+    const actions = el('div', 'settings-upload-actions');
+
+    const openBtn = el('button', '', '↗');
+    openBtn.title = 'Open file';
+    openBtn.addEventListener('click', () => {
+      ipcRenderer.invoke('fs:open-external', { filePath: image.path });
+    });
+    actions.appendChild(openBtn);
+
+    const copyBtn = el('button', '', '⧉');
+    copyBtn.title = 'Copy path';
+    copyBtn.addEventListener('click', () => {
+      navigator.clipboard.writeText(image.path);
+    });
+    actions.appendChild(copyBtn);
+
+    const deleteBtn = el('button', '', '✕');
+    deleteBtn.title = 'Delete';
+    deleteBtn.addEventListener('click', async () => {
+      const res = await ipcRenderer.invoke('app:delete-pasted-image', { filePath: image.path });
+      pastedImagesList = res.images || [];
+      renderSettingsUploads();
+    });
+    actions.appendChild(deleteBtn);
+
+    row.appendChild(actions);
+    settingsUploadsEl.appendChild(row);
+  }
+}
+
 // Theme in effect when Settings was opened — restored on Cancel since picking
 // a theme in the dropdown previews it live (Monaco's theme is a single global,
 // see editor.js's EDITOR_THEMES comment), not just in the preview snippet.
@@ -1329,6 +1848,9 @@ settingsBtn.addEventListener('click', async () => {
   const devicesRes = await ipcRenderer.invoke('app:get-trusted-devices');
   trustedDevicesList = devicesRes.devices || [];
   renderSettingsDevices();
+  const uploadsRes = await ipcRenderer.invoke('app:get-pasted-images');
+  pastedImagesList = uploadsRes.images || [];
+  renderSettingsUploads();
   settingsOverlay.classList.remove('hidden');
   // Created after the overlay is shown, not before, so Monaco never has to
   // measure a display:none container.
@@ -1436,13 +1958,32 @@ ipcRenderer.on('app:state', (_e, newState) => {
   renderSidebar();
 });
 
-window.addEventListener('resize', () => {
-  if (!activeSessionId || !slotTerminalEl.classList.contains('visible')) return;
-  const entry = sessionTerms.get(activeSessionId);
-  if (!entry) return;
-  entry.fitAddon.fit();
-  ipcRenderer.send('session:resize', { sessionId: activeSessionId, cols: entry.term.cols, rows: entry.term.rows });
+// The MCP bridge creating or capturing a browser session asks for it to
+// actually be shown (a screenshot needs a real on-screen surface to capture,
+// and "add a new Chrome session" should visibly show up, not run invisibly).
+// Unlike splitBrowserSession (a toggle meant for a human clicking the same
+// row twice), this only ever opens it -- repeated screenshot_browser calls
+// on an already-visible session must not flip its pane closed.
+function ensureBrowserSessionVisible(browserId) {
+  ensureBrowserHost(browserId);
+  if (browserPaneIndex(browserId) !== -1) return;
+  const pane = { kind: 'browser', browserId };
+  if (panes[0].kind === 'empty') {
+    setPrimaryPane(pane);
+  } else {
+    panes[1] = pane;
+    splitOn = true;
+    syncActiveSessionId();
+    applyLayout();
+    renderSidebar();
+  }
+}
+
+ipcRenderer.on('app:show-browser-session', (_e, { id }) => {
+  ensureBrowserSessionVisible(id);
 });
+
+window.addEventListener('resize', refitVisibleSessionPanes);
 
 (async function init() {
   state = await ipcRenderer.invoke('app:get-state');

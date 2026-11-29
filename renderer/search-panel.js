@@ -12,7 +12,7 @@ function openSearchForFolder(folder) {
     // Bring this folder's Files screen into view first (mirrors
     // showFilesListing), then layer search mode on top of it.
     filesPanelState = { folderId: folder.id, view: 'files' };
-    singleModeShowing = 'files';
+    setPrimaryPane({ kind: 'files' });
     applyLayout();
     renderSidebar();
     renderFilesTree(folder);
@@ -282,7 +282,7 @@ quickOpenOverlay.addEventListener('click', (ev) => {
 document.addEventListener('keydown', (ev) => {
   const mod = ev.ctrlKey || ev.metaKey;
   if (!mod) return;
-  if (ev.target && ev.target.closest && ev.target.closest('#slot-terminal')) return;
+  if (ev.target && ev.target.closest && ev.target.closest('.term-container')) return;
 
   const key = ev.key.toLowerCase();
   if (key === 'p' && !ev.shiftKey) {

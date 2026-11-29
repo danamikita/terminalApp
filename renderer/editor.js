@@ -360,7 +360,7 @@ async function openFileInEditor(folder, filePath, preferPreview) {
   // be showing — bring the tree column in sync too, not just the tab strip.
   const treeAlreadyShowing = filesPanelState && filesPanelState.folderId === folder.id && filesPanelState.view === 'files';
   filesPanelState = { folderId: folder.id, view: 'files' };
-  singleModeShowing = 'files';
+  setPrimaryPane({ kind: 'files' });
   if (!treeAlreadyShowing) renderFilesTree(folder);
 
   if (tabs.has(filePath)) {
@@ -405,7 +405,7 @@ function switchToTab(folder, filePath) {
   saveCurrentViewState(folder); // save the outgoing tab within this same folder
   activeEditorTab.set(folder.id, filePath);
   filesPanelState = { folderId: folder.id, view: 'files' };
-  singleModeShowing = 'files';
+  setPrimaryPane({ kind: 'files' });
   applyLayout();
   renderSidebar();
   renderFilesTabs(folder);
@@ -714,6 +714,167 @@ async function pickAndJumpToLocation(folder, locations) {
   await jumpToLspLocation(folder, locations[Number(choice)]);
 }
 
+// --- Find All References results panel (docked in the Files slot, same
+// home as the text-search results in search-panel.js) ---
+//
+// A native popup menu (pickAndJumpToLocation, above) is fine for Go to
+// Definition's rare multi-result case, but References routinely comes back
+// with a dozen+ hits across several files that someone wants to step
+// through one at a time -- that needs to stay on screen across jumps,
+// which a one-shot popup menu can't do.
+
+let referencesPanelState = null; // { folderId, title, items: [{filePath, relPath, loc, lineText}], activeIndex }
+let referencesPanelContextKey = null; // Monaco context key, true while the panel is open (see registerCsharpProviders)
+
+// Prefers an already-open tab's live model text (so unsaved edits are
+// reflected) and only falls back to a disk read for files that aren't open.
+async function linesForFile(folder, filePath) {
+  const tabs = editorTabs.get(folder.id);
+  const tab = tabs && tabs.get(filePath);
+  if (tab && tab.model) return tab.model.getValue().split('\n');
+  const res = await ipcRenderer.invoke('fs:read-file', { filePath });
+  return res.ok ? res.content.split('\n') : null;
+}
+
+async function buildReferenceItems(folder, locations) {
+  const byFile = new Map();
+  for (const loc of locations) {
+    const filePath = lspUriToPath(loc.uri);
+    if (!byFile.has(filePath)) byFile.set(filePath, []);
+    byFile.get(filePath).push(loc);
+  }
+
+  const items = [];
+  for (const [filePath, locs] of byFile) {
+    const lines = await linesForFile(folder, filePath);
+    const relPath = path.relative(folder.path, filePath);
+    for (const loc of locs) {
+      const lineText = lines ? lines[loc.range.start.line] || '' : '';
+      items.push({ filePath, relPath, loc, lineText });
+    }
+  }
+  items.sort((a, b) => (a.relPath === b.relPath ? a.loc.range.start.line - b.loc.range.start.line : a.relPath.localeCompare(b.relPath)));
+  return items;
+}
+
+async function showReferencesPanel(folder, title, locations) {
+  const items = await buildReferenceItems(folder, locations);
+  referencesPanelState = { folderId: folder.id, title, items, activeIndex: 0 };
+  searchPanelState = null; // mutually exclusive with the files tree's text-search overlay
+
+  referencesPanelContextKey?.set(true);
+
+  filesPanelState = { folderId: folder.id, view: 'files' };
+  setPrimaryPane({ kind: 'files' });
+  applyLayout();
+  renderSidebar();
+  showFilesTabsFor(folder);
+  await jumpToReferenceItem(folder, 0);
+}
+
+function closeReferencesPanel(folder) {
+  referencesPanelState = null;
+  referencesPanelContextKey?.set(false);
+  renderFilesTree(folder);
+}
+
+async function jumpToReferenceItem(folder, index) {
+  if (!referencesPanelState) return;
+  const items = referencesPanelState.items;
+  if (index < 0 || index >= items.length) return;
+  referencesPanelState.activeIndex = index;
+  renderFilesTree(folder);
+  await jumpToLspLocation(folder, items[index].loc);
+}
+
+function stepReferenceItem(folder, delta) {
+  if (!referencesPanelState || referencesPanelState.items.length === 0) return;
+  const items = referencesPanelState.items;
+  const next = (referencesPanelState.activeIndex + delta + items.length) % items.length;
+  jumpToReferenceItem(folder, next);
+}
+
+// Renders into #files-tree-body, same convention as renderSearchPanel —
+// renderFilesTree (renderer.js) routes here whenever referencesPanelState
+// is active for the folder currently shown.
+function renderReferencesPanel(folder) {
+  if (!referencesPanelState || referencesPanelState.folderId !== folder.id) return;
+  filesTreeBodyEl.innerHTML = '';
+
+  const header = el('div', 'search-panel-header');
+  header.appendChild(el('span', 'references-panel-title', `${referencesPanelState.title} (${referencesPanelState.items.length})`));
+
+  const prevBtn = el('button', 'search-case-btn', '↑');
+  prevBtn.title = 'Previous reference (Shift+F8)';
+  prevBtn.addEventListener('click', () => stepReferenceItem(folder, -1));
+  header.appendChild(prevBtn);
+
+  const nextBtn = el('button', 'search-case-btn', '↓');
+  nextBtn.title = 'Next reference (F8)';
+  nextBtn.addEventListener('click', () => stepReferenceItem(folder, 1));
+  header.appendChild(nextBtn);
+
+  const closeBtn = el('button', 'search-case-btn', '✕');
+  closeBtn.title = 'Close';
+  closeBtn.addEventListener('click', () => closeReferencesPanel(folder));
+  header.appendChild(closeBtn);
+
+  filesTreeBodyEl.appendChild(header);
+
+  const body = el('div', 'search-panel-body');
+  filesTreeBodyEl.appendChild(body);
+
+  if (referencesPanelState.items.length === 0) {
+    body.appendChild(el('div', 'empty-hint', 'No references found.'));
+    return;
+  }
+
+  const byFile = new Map();
+  referencesPanelState.items.forEach((item, i) => {
+    if (!byFile.has(item.relPath)) byFile.set(item.relPath, []);
+    byFile.get(item.relPath).push(i);
+  });
+
+  for (const [relPath, indices] of byFile) {
+    const group = el('div', 'search-file-group');
+
+    const groupHeader = el('div', 'search-file-header');
+    groupHeader.appendChild(el('span', 'fb-icon', '📄'));
+    groupHeader.appendChild(el('span', 'search-file-path', relPath));
+    groupHeader.appendChild(el('span', 'search-file-count', String(indices.length)));
+    group.appendChild(groupHeader);
+
+    for (const i of indices) {
+      const item = referencesPanelState.items[i];
+      const row = el('div', 'search-match-row' + (i === referencesPanelState.activeIndex ? ' active' : ''));
+      row.appendChild(el('span', 'search-match-line', String(item.loc.range.start.line + 1)));
+      row.appendChild(el('span', 'search-match-text', item.lineText.trim()));
+      row.addEventListener('click', () => jumpToReferenceItem(folder, i));
+      group.appendChild(row);
+    }
+
+    body.appendChild(group);
+  }
+}
+
+// F8/Shift+F8 step through the open references panel; Escape closes it.
+// Ignored while a terminal has focus, matching search-panel.js's quick-open
+// shortcuts.
+document.addEventListener('keydown', (ev) => {
+  if (!referencesPanelState) return;
+  if (ev.target && ev.target.closest && ev.target.closest('.term-container')) return;
+  const folder = state.folders.find((f) => f.id === referencesPanelState.folderId);
+  if (!folder) return;
+
+  if (ev.key === 'F8') {
+    ev.preventDefault();
+    stepReferenceItem(folder, ev.shiftKey ? -1 : 1);
+  } else if (ev.key === 'Escape') {
+    ev.preventDefault();
+    closeReferencesPanel(folder);
+  }
+});
+
 async function requestCsharpLocations(channel, editorInstance) {
   const model = editorInstance.getModel();
   const position = editorInstance.getPosition();
@@ -771,7 +932,54 @@ function registerCsharpProviders() {
       keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F12],
       run: async (editorInstance) => {
         const { folder, locations } = await requestCsharpLocations('csharp:references', editorInstance);
-        if (folder) await pickAndJumpToLocation(folder, locations);
+        if (!folder) return;
+        if (locations && locations.length > 1) await showReferencesPanel(folder, 'References', locations);
+        else await pickAndJumpToLocation(folder, locations);
+      },
+    });
+
+    // F8/Shift+F8/Escape as Monaco actions (not just the document-level
+    // listener below) so they work the moment a jump lands focus back in
+    // the editor. Gated on a context key (only true while the panel is
+    // open) rather than registered unconditionally -- Escape in particular
+    // has existing Monaco-default uses (dismiss the suggest widget, etc.)
+    // that a keyless/unconditional action would otherwise shadow for every
+    // file, not just while stepping through references. F8 has no such
+    // conflict in this app (monaco.editor.setModelMarkers is never called,
+    // so Monaco's default "next marker" binding has nothing to do here
+    // regardless), but the same gating is harmless for it too.
+    referencesPanelContextKey = ed.createContextKey('referencesPanelOpen', false);
+
+    ed.addAction({
+      id: 'references.next',
+      label: 'Next Reference',
+      precondition: 'referencesPanelOpen',
+      keybindings: [monaco.KeyCode.F8],
+      run: () => {
+        const folder = referencesPanelState && state.folders.find((f) => f.id === referencesPanelState.folderId);
+        if (folder) stepReferenceItem(folder, 1);
+      },
+    });
+
+    ed.addAction({
+      id: 'references.previous',
+      label: 'Previous Reference',
+      precondition: 'referencesPanelOpen',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F8],
+      run: () => {
+        const folder = referencesPanelState && state.folders.find((f) => f.id === referencesPanelState.folderId);
+        if (folder) stepReferenceItem(folder, -1);
+      },
+    });
+
+    ed.addAction({
+      id: 'references.close',
+      label: 'Close References Panel',
+      precondition: 'referencesPanelOpen',
+      keybindings: [monaco.KeyCode.Escape],
+      run: () => {
+        const folder = referencesPanelState && state.folders.find((f) => f.id === referencesPanelState.folderId);
+        if (folder) closeReferencesPanel(folder);
       },
     });
   });

@@ -12,6 +12,10 @@ export function setConfigDirName(dirName: string): void {
   CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
 }
 
+export function getConfigDir(): string {
+  return CONFIG_DIR;
+}
+
 export function loadConfig(): AppConfig {
   try {
     const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
