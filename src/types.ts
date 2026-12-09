@@ -46,6 +46,7 @@ export interface AppConfig {
   defaultShell?: ShellType;
   trustedDevices?: TrustedDevice[];
   editorTheme?: string;
+  lastRepoDir?: string;
 }
 
 export interface SessionSnapshot {
@@ -84,6 +85,7 @@ export interface AppState {
   autoResume: boolean;
   defaultShell: ShellType;
   editorTheme: string;
+  lastRepoDir?: string;
 }
 
 export type GitInfo =

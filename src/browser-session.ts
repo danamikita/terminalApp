@@ -119,6 +119,32 @@ export class BrowserSession {
     this.view.webContents.stop();
   }
 
+  // Coordinates are relative to the view's own content, same space as
+  // capturePagePng()'s image -- so a caller can screenshot, find where to
+  // click, and click, without needing to know the pane's on-screen position.
+  click(x: number, y: number): void {
+    const wc = this.view.webContents;
+    wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+    wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+  }
+
+  // Inserts text directly into whatever's currently focused (click() a field
+  // first), rather than synthesizing one keyboard event per character --
+  // works reliably against JS-controlled inputs that only care about the
+  // resulting value, same as an IME commit would.
+  typeText(text: string): void {
+    this.view.webContents.insertText(text);
+  }
+
+  // For keys that aren't "text", e.g. Enter to submit a form or Tab to move
+  // to the next field. `key` is an Electron accelerator key code such as
+  // 'Enter', 'Tab', 'Escape', 'Backspace', 'ArrowDown'.
+  pressKey(key: string): void {
+    const wc = this.view.webContents;
+    wc.sendInputEvent({ type: 'keyDown', keyCode: key });
+    wc.sendInputEvent({ type: 'keyUp', keyCode: key });
+  }
+
   rename(name: string): void {
     const trimmed = name.trim();
     if (trimmed) this.name = trimmed;

@@ -39,6 +39,9 @@ export interface McpBridgeDeps {
   ) => { ok: true; id: string } | { ok: false; error: string };
   navigateBrowser: (id: string, url: string) => boolean;
   browserNav: (id: string, action: 'back' | 'forward' | 'reload' | 'stop') => boolean;
+  clickBrowser: (id: string, x: number, y: number) => boolean;
+  typeBrowser: (id: string, text: string) => boolean;
+  pressBrowserKey: (id: string, key: string) => boolean;
   captureBrowserPng: (id: string) => Promise<Buffer | null>;
   getBrowserText: (id: string) => Promise<string | null>;
   killBrowserSession: (id: string) => boolean;
@@ -125,6 +128,24 @@ export function startMcpBridge(deps: McpBridgeDeps, configDir: string): Promise<
           if (req.method === 'POST' && (m = pathname.match(/^\/browser\/([^/]+)\/nav$/))) {
             const { action } = JSON.parse((await readBody(req)) || '{}');
             const ok = deps.browserNav(m[1], action);
+            return sendJson(res, ok ? 200 : 404, { ok });
+          }
+
+          if (req.method === 'POST' && (m = pathname.match(/^\/browser\/([^/]+)\/click$/))) {
+            const { x, y } = JSON.parse((await readBody(req)) || '{}');
+            const ok = deps.clickBrowser(m[1], Number(x), Number(y));
+            return sendJson(res, ok ? 200 : 404, { ok });
+          }
+
+          if (req.method === 'POST' && (m = pathname.match(/^\/browser\/([^/]+)\/type$/))) {
+            const { text } = JSON.parse((await readBody(req)) || '{}');
+            const ok = deps.typeBrowser(m[1], text || '');
+            return sendJson(res, ok ? 200 : 404, { ok });
+          }
+
+          if (req.method === 'POST' && (m = pathname.match(/^\/browser\/([^/]+)\/key$/))) {
+            const { key } = JSON.parse((await readBody(req)) || '{}');
+            const ok = deps.pressBrowserKey(m[1], key || '');
             return sendJson(res, ok ? 200 : 404, { ok });
           }
 

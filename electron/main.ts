@@ -55,6 +55,7 @@ let ideRules: IdeRuleConfig[] = config.ideRules && config.ideRules.length > 0 ? 
 let defaultShell: ShellType = config.defaultShell || 'cmd';
 let editorTheme: string = config.editorTheme || 'vs-dark';
 let trustedDevices: TrustedDevice[] = config.trustedDevices || [];
+let lastRepoDir: string | undefined = config.lastRepoDir;
 let lastSeenFlushTimer: NodeJS.Timeout | null = null;
 
 let win: BrowserWindow | null = null;
@@ -77,6 +78,7 @@ function persist(): void {
     defaultShell,
     trustedDevices,
     editorTheme,
+    lastRepoDir,
   });
 }
 
@@ -295,6 +297,7 @@ function getState(): AppState {
     autoResume: autoResumeEnabled,
     defaultShell,
     editorTheme,
+    lastRepoDir,
     folders: folders.map<FolderSnapshot>((f) => ({
       id: f.id,
       name: f.name,
@@ -525,6 +528,24 @@ if (!gotLock) {
           else if (action === 'stop') bs.stop();
           return true;
         },
+        clickBrowser: (id, x, y) => {
+          const bs = findBrowserSession(id);
+          if (!bs) return false;
+          bs.click(x, y);
+          return true;
+        },
+        typeBrowser: (id, text) => {
+          const bs = findBrowserSession(id);
+          if (!bs) return false;
+          bs.typeText(text);
+          return true;
+        },
+        pressBrowserKey: (id, key) => {
+          const bs = findBrowserSession(id);
+          if (!bs) return false;
+          bs.pressKey(key);
+          return true;
+        },
         captureBrowserPng: async (id) => {
           const bs = findBrowserSession(id);
           if (!bs) return null;
@@ -571,11 +592,12 @@ app.on('before-quit', () => {
 
 ipcMain.handle('app:get-state', () => getState());
 
-ipcMain.handle('app:pick-directory', async (_e, args?: { title?: string }) => {
+ipcMain.handle('app:pick-directory', async (_e, args?: { title?: string; defaultPath?: string }) => {
   if (!win) return null;
   const result = await dialog.showOpenDialog(win, {
     properties: ['openDirectory'],
     title: args?.title,
+    defaultPath: args?.defaultPath && pathIsValidDir(args.defaultPath) ? args.defaultPath : undefined,
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   return result.filePaths[0];
@@ -593,6 +615,7 @@ ipcMain.handle('app:add-folder', (_e, args: { folderPath: string; name: string }
   if (!pathIsValidDir(resolved)) {
     return { ok: false, error: `Not a directory: ${resolved}`, state: getState() };
   }
+  lastRepoDir = path.dirname(resolved);
   registerFolder(args.name.trim() || path.basename(resolved), resolved);
   return { ok: true, state: getState() };
 });
@@ -631,6 +654,7 @@ ipcMain.handle('app:clone-repo', async (_e, args: { parentPath: string; name: st
   activeClone = null;
   if (!result.ok) return { ok: false, error: result.error };
 
+  lastRepoDir = args.parentPath;
   registerFolder(name, resolved);
   return { ok: true, state: getState() };
 });

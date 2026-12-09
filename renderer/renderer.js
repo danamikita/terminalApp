@@ -1338,7 +1338,7 @@ async function unarchiveFolder(folder) {
 }
 
 addFolderBtn.addEventListener('click', async () => {
-  const dir = await ipcRenderer.invoke('app:pick-directory');
+  const dir = await ipcRenderer.invoke('app:pick-directory', { defaultPath: state.lastRepoDir });
   if (!dir) return;
   openModal('Display name:', basename(dir), async (name) => {
     if (name === null) return;
@@ -1387,6 +1387,10 @@ function resetCloneModal() {
 
 cloneRepoBtn.addEventListener('click', () => {
   resetCloneModal();
+  if (state.lastRepoDir) {
+    cloneDestDir = state.lastRepoDir;
+    cloneDestInput.value = state.lastRepoDir;
+  }
   cloneOverlay.classList.remove('hidden');
   cloneUrlInput.focus();
 });
@@ -1402,7 +1406,10 @@ cloneNameInput.addEventListener('input', () => {
 });
 
 cloneBrowseBtn.addEventListener('click', async () => {
-  const dir = await ipcRenderer.invoke('app:pick-directory', { title: 'Choose where to clone into' });
+  const dir = await ipcRenderer.invoke('app:pick-directory', {
+    title: 'Choose where to clone into',
+    defaultPath: cloneDestDir || state.lastRepoDir,
+  });
   if (!dir) return;
   cloneDestDir = dir;
   cloneDestInput.value = dir;

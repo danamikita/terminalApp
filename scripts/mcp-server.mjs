@@ -201,6 +201,48 @@ server.registerTool(
 );
 
 server.registerTool(
+  'click_browser',
+  {
+    title: 'Click in a Chrome session',
+    description:
+      "Clicks at (x, y) on a Chrome session's page -- the same coordinate space as screenshot_browser's image, so take a screenshot first to find where to click. Use this to focus a field before type_browser, press a button, open a dropdown, check a checkbox, etc.",
+    inputSchema: { browserId: z.string(), x: z.number(), y: z.number() },
+  },
+  async ({ browserId, x, y }) => {
+    await bridgeFetch('POST', `/browser/${browserId}/click`, { x, y });
+    return textResult(`Clicked (${x}, ${y}).`);
+  }
+);
+
+server.registerTool(
+  'type_browser',
+  {
+    title: 'Type into a Chrome session',
+    description:
+      "Types `text` into whatever element is currently focused on a Chrome session's page -- click_browser a field first to focus it. Inserts the text directly rather than simulating keystrokes, so it works reliably against JS-controlled form fields.",
+    inputSchema: { browserId: z.string(), text: z.string() },
+  },
+  async ({ browserId, text }) => {
+    await bridgeFetch('POST', `/browser/${browserId}/type`, { text });
+    return textResult('Typed.');
+  }
+);
+
+server.registerTool(
+  'key_browser',
+  {
+    title: 'Press a key in a Chrome session',
+    description:
+      "Sends a single named key press (e.g. 'Enter', 'Tab', 'Escape', 'Backspace', 'ArrowDown') to a Chrome session's page -- for submitting a form, moving to the next field, or dismissing a menu.",
+    inputSchema: { browserId: z.string(), key: z.string() },
+  },
+  async ({ browserId, key }) => {
+    await bridgeFetch('POST', `/browser/${browserId}/key`, { key });
+    return textResult(`Pressed ${key}.`);
+  }
+);
+
+server.registerTool(
   'screenshot_browser',
   {
     title: 'See a Chrome session',
